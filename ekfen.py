@@ -11,18 +11,30 @@ The method has three stages (paper, Sect. 3.4):
   Stage 2  A Kalman filter smooths each component.
   Stage 3  Elastic net shrinks the coefficients and keeps the relevant ones.
 
-Models are scored with RSS, RMSE, MAE and MASE (paper, Sect. 3.5).
+No look-ahead: the decomposition never sees test data while training.
+  - Training rows come from an EEMD of the training data only.
+  - Each test row t comes from an EEMD of the data up to and including t
+    (walk-forward), keeping only the last value. So a test prediction uses
+    only information that existed on that date.
+
+Models are scored with RSS, RMSE, MAE and MASE (paper, Sect. 3.5). The MASE
+scale is the naive one-step error on the TRAINING data (Hyndman and
+Koehler 2006), so it does not depend on the test period.
 """
+
+import warnings
 
 import numpy as np
 import pandas as pd
+from joblib import Parallel, delayed
+from numba import njit
 from PyEMD import EEMD
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import (LinearRegression, RidgeCV, LassoCV,
                                   ElasticNetCV)
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
 from sklearn.model_selection import TimeSeriesSplit, KFold
-from numba import njit
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 # Cross-validation folds used to pick the penalty strength.
 #   "kfold": 10 shuffled folds (standard K-fold, used in the simulation)
@@ -41,7 +53,7 @@ def eemd_components(x, n_imfs=5, trials=100, seed=0):
     """Split one series into IMF1..IMFn plus a residual (paper Eq. 6).
 
     IMF1 is the fastest wiggle, the last IMF the slowest cycle, and the
-    residual is the long-run trend. The count is fixed at n_imfs so the
+    residual is everything slower. The count is fixed at n_imfs so the
     columns line up; any extra slow IMFs are folded into the residual.
     """
     x = np.asarray(x, dtype=float)
@@ -61,9 +73,7 @@ def kalman_smooth(c, V=1.0, W=1.0):
 
     State:        z_t = z_{t-1} + w_t      w ~ N(0, W)
     Observation:  c_t = z_t + v_t          v ~ N(0, V)
-    V = W = 1 as in the paper (Sect. 3.5). The filter starts from a vague
-    guess (z = 0, P very large) and only looks backward, so it can run in
-    real time.
+    V = W = 1 as in the paper (Sect. 3.5). The filter only looks backward.
     """
     c = np.asarray(c, dtype=float)
     z, P = 0.0, 1e7
@@ -78,29 +88,53 @@ def kalman_smooth(c, V=1.0, W=1.0):
 
 
 # ============================================================ FEATURE SETS
-def make_features(X, use_eemd=True, use_kf=True, n_imfs=5, seed=0,
-                  decomp=None):
-    """Turn the raw predictors into model inputs.
+def component_names(name, n_imfs):
+    return [f"{name}_IMF{j + 1}" for j in range(n_imfs)] + [f"{name}_resid"]
 
-    use_eemd=True,  use_kf=True   -> E.KF   (the paper's method)
-    use_eemd=True,  use_kf=False  -> EEMD only
-    use_eemd=False, use_kf=True   -> KF only
-    use_eemd=False, use_kf=False  -> raw predictors
-    decomp: optional precomputed EEMD components, to avoid running it twice
-    """
-    cols = {}
+
+def _endpoint(X, t, n_imfs, seed):
+    """Decompose data up to and including row t; return the last value of
+    each raw component and of each Kalman-smoothed component."""
+    raw, kf = [], []
     for name in X.columns:
-        x = X[name].values
-        if use_eemd:
-            comps = (decomp[name] if decomp is not None
-                     else eemd_components(x, n_imfs, seed=seed))
-            names = [f"{name}_IMF{j + 1}" for j in range(n_imfs)] + \
-                    [f"{name}_resid"]
-        else:
-            comps, names = [x], [name]
-        for cname, c in zip(names, comps):
-            cols[cname] = kalman_smooth(c) if use_kf else c
-    return pd.DataFrame(cols, index=X.index)
+        comps = eemd_components(X[name].values[:t + 1], n_imfs, seed=seed)
+        raw.extend(comps[:, -1])
+        kf.extend(kalman_smooth(c)[-1] for c in comps)
+    return raw, kf
+
+
+def make_feature_sets(X, n_train, n_imfs=5, seed=0, jobs=1):
+    """Build the four input sets without look-ahead.
+
+    Returns a dict of DataFrames with the same rows as X:
+      "E.KF"      EEMD + Kalman (the paper's method)
+      "EEMD-only" EEMD without the Kalman step
+      "KF-only"   Kalman filter on the raw predictors (already causal)
+      "raw"       the predictors as they are
+    """
+    cols = [c for name in X.columns for c in component_names(name, n_imfs)]
+
+    # training rows: decomposition of the training data only
+    raw_tr, kf_tr = [], []
+    for name in X.columns:
+        comps = eemd_components(X[name].values[:n_train], n_imfs, seed=seed)
+        raw_tr.append(comps)
+        kf_tr.append(np.array([kalman_smooth(c) for c in comps]))
+    raw_tr = np.vstack(raw_tr).T
+    kf_tr = np.vstack(kf_tr).T
+
+    # test rows: walk forward, one decomposition per date
+    ends = Parallel(n_jobs=jobs)(delayed(_endpoint)(X, t, n_imfs, seed)
+                                 for t in range(n_train, len(X)))
+    raw_te = np.array([e[0] for e in ends]).reshape(-1, len(cols))
+    kf_te = np.array([e[1] for e in ends]).reshape(-1, len(cols))
+
+    to_df = lambda a, b: pd.DataFrame(np.vstack([a, b]), index=X.index,
+                                      columns=cols)
+    kf_only = pd.DataFrame({c: kalman_smooth(X[c].values) for c in X.columns},
+                           index=X.index)
+    return {"E.KF": to_df(kf_tr, kf_te), "EEMD-only": to_df(raw_tr, raw_te),
+            "KF-only": kf_only, "raw": X.copy()}
 
 
 # =================================================================== STAGE 3
@@ -122,12 +156,15 @@ def _threshold(z, lam, kind, gamma):
 @njit(cache=True)
 def _cd_path(X, y, lams, kind, gamma):
     """Coordinate descent along a path of penalty values (warm starts).
-    X must be standardized and y centered."""
+    X must be standardized and y centered. Also returns how many penalty
+    values stopped at the iteration limit without converging."""
     n, p = X.shape
     B = np.zeros((len(lams), p))
     b = np.zeros(p)
     r = y.copy()
+    not_converged = 0
     for k in range(len(lams)):
+        converged = False
         for _ in range(2000):
             biggest = 0.0
             for j in range(p):
@@ -139,9 +176,12 @@ def _cd_path(X, y, lams, kind, gamma):
                     b[j] = new
                     biggest = max(biggest, abs(d))
             if biggest < 1e-7:
+                converged = True
                 break
+        if not converged:
+            not_converged += 1
         B[k] = b
-    return B
+    return B, not_converged
 
 
 class _PenalizedCV:
@@ -149,32 +189,32 @@ class _PenalizedCV:
     (scikit-learn has no SCAD or MCP, so this small solver fills the gap.)"""
 
     def __init__(self, kind):
+        self.name = kind
         self.kind = {"SCAD": 0, "MCP": 1}[kind]
-        self.mixes = [3.7] if kind == "SCAD" else [3.0]
+        self.gamma = 3.7 if kind == "SCAD" else 3.0
 
-    def _path(self, X, y, lams, g):
+    def _path(self, X, y, lams):
         sc = StandardScaler().fit(X)
         ym = y.mean()
-        return sc, ym, _cd_path(sc.transform(X), y - ym, lams, self.kind, g)
+        B, bad = _cd_path(sc.transform(X), y - ym, lams, self.kind,
+                          self.gamma)
+        return sc, ym, B, bad
 
     def fit(self, X, y):
         X, y = np.asarray(X, float), np.asarray(y, float)
         Xs = StandardScaler().fit_transform(X)
-        best = (np.inf, None, None)
-        for g in self.mixes:
-            lam_max = np.max(np.abs(Xs.T @ (y - y.mean()))) / len(y)
-            lams = lam_max * np.logspace(0, -3, 50)
-            err = np.zeros(len(lams))
-            for tr, va in CV.split(X):
-                sc, ym, B = self._path(X[tr], y[tr], lams, g)
-                P = sc.transform(X[va]) @ B.T + ym
-                err += ((y[va][:, None] - P) ** 2).mean(axis=0)
-            k = int(np.argmin(err))
-            if err[k] < best[0]:
-                best = (err[k], g, lams[:k + 1])
-        _, self.mix_, lams = best
-        self.lambda_ = lams[-1]
-        self.sc, self.ym, B = self._path(X, y, lams, self.mix_)
+        lam_max = np.max(np.abs(Xs.T @ (y - y.mean()))) / len(y)
+        lams = lam_max * np.logspace(0, -3, 50)
+        err = np.zeros(len(lams))
+        for tr, va in CV.split(X):
+            sc, ym, B, _ = self._path(X[tr], y[tr], lams)
+            P = sc.transform(X[va]) @ B.T + ym
+            err += ((y[va][:, None] - P) ** 2).mean(axis=0)
+        k = int(np.argmin(err))
+        self.sc, self.ym, B, bad = self._path(X, y, lams[:k + 1])
+        if bad:
+            warnings.warn(f"{self.name}: solver hit its iteration limit on "
+                          f"{bad} penalty value(s)", ConvergenceWarning)
         self.coef_ = B[-1]
         return self
 
@@ -226,58 +266,64 @@ def coefficients(model, columns):
 
 
 # ================================================================= METRICS
-def metrics(y, yhat):
-    """Paper Eqs. 25 to 28. MASE below 1 = better than the naive forecast."""
+def metrics(y, yhat, y_train):
+    """Paper Eqs. 25 to 28.
+
+    MASE divides the test MAE by the average one-step naive error measured
+    on the TRAINING data, mean |y_t - y_{t-1}| (Hyndman and Koehler 2006).
+    MASE below 1 = smaller errors than the naive forecast made in-sample.
+    """
     y, yhat = np.asarray(y, float), np.asarray(yhat, float)
     e = y - yhat
-    naive = np.mean(np.abs(np.diff(y)))
+    scale = np.mean(np.abs(np.diff(np.asarray(y_train, float))))
     return {"RSS": np.sum(e ** 2),
             "RMSE": np.sqrt(np.mean(e ** 2)),
             "MAE": np.mean(np.abs(e)),
-            "MASE": np.mean(np.abs(e)) / naive}
+            "MASE": np.mean(np.abs(e)) / scale}
 
 
 # ========================================================== FULL COMPARISON
 REGRESSIONS = ["OLS", "SCAD", "MCP", "Ridge", "adLASSO", "LASSO", "EN"]
 
 
-def compare(X, y, train_frac=0.7, n_imfs=5, seed=0, cv="kfold"):
-    """Fit every model on the first 70% and score it on the last 30%.
+def compare(X, y, train_frac=0.7, n_train=None, n_imfs=5, seed=0,
+            cv="kfold", features=None, extra=None, jobs=1):
+    """Fit every model on the training rows and score it on the test rows.
 
-    Rows:
+    Every model gets the same information for a given row. Rows:
       E.KF.<model>  for each of the 7 regressions (paper Table 1)
       EEMD-only EN, KF-only EN, EN-only, OLS (benchmarks, paper Sect. 1)
+      plus any rows in `extra` ({name: test predictions}), such as a naive
+      forecast.
+
+    features: optional output of make_feature_sets (lets the caller reuse
+    the slow walk-forward decomposition).
     Returns (results table, test predictions, E.KF.EN coefficients).
     """
     set_cv(cv)
-    n_train = int(len(y) * train_frac)
     y = np.asarray(y, float)
+    n_train = n_train or int(len(y) * train_frac)
     ytr, yte = y[:n_train], y[n_train:]
+    feats = features or make_feature_sets(X, n_train, n_imfs, seed, jobs)
 
-    decomp = {c: eemd_components(X[c].values, n_imfs, seed=seed)
-              for c in X.columns}                    # decompose once, reuse
-    feats = {
-        "E.KF": make_features(X, True, True, n_imfs, decomp=decomp),
-        "EEMD-only": make_features(X, True, False, n_imfs, decomp=decomp),
-        "KF-only": make_features(X, False, True),
-        "raw": X,
-    }
     runs = [(f"E.KF.{m}", "E.KF", m) for m in REGRESSIONS] + [
         ("EEMD-only EN", "EEMD-only", "EN"),
         ("KF-only EN", "KF-only", "EN"),
         ("EN-only", "raw", "EN"),
         ("OLS", "raw", "OLS"),
     ]
-
     rows, preds, coef = {}, {"actual": yte}, None
     for label, fset, mname in runs:
         F = feats[fset].values
         model = make_model(mname).fit(F[:n_train], ytr)
         p = model.predict(F[n_train:])
-        rows[label] = metrics(yte, p)
+        rows[label] = metrics(yte, p, ytr)
         preds[label] = p
         if label == "E.KF.EN":
             coef = coefficients(model, feats["E.KF"].columns)
+    for label, p in (extra or {}).items():
+        rows[label] = metrics(yte, p, ytr)
+        preds[label] = np.asarray(p, float)
 
-    idx = X.index[n_train:]
+    idx = feats["raw"].index[n_train:]
     return pd.DataFrame(rows).T, pd.DataFrame(preds, index=idx), coef

@@ -1,55 +1,36 @@
-# Step-by-Step Guide: Setting Up, Understanding and Running the Code
+# Guide: Setup, Code Walkthrough and Outputs
 
-This guide takes you from an empty computer to the project running and published on GitHub. Part 3 explains what every section of the code does and which part of the paper it comes from.
+## Part 1. Setup
 
----
+### Requirements
+- Python 3.13 or 3.14
+- Git
+- A code editor, for example VS Code with the Python extension
 
-## Part 1. Where you write the code
-
-You write Python in a code editor and run it from a terminal. Use VS Code. It's free and has both built in.
-
-### Step 1. Install Python
-1. Go to python.org/downloads and download Python 3.12.
-2. Windows: on the first installer screen, check "Add python.exe to PATH" before clicking Install.
-3. Mac: run the installer with the default options.
-4. Check it worked. Open Terminal (Mac) or Command Prompt (Windows) and type:
-   ```
-   python --version
-   ```
-   On a Mac you may need `python3 --version`. You should see `Python 3.12.x`.
-
-### Step 2. Install VS Code
-1. Go to code.visualstudio.com and install it.
-2. Open VS Code, click the Extensions icon on the left bar (four squares), search "Python", and install the one by Microsoft.
-
-### Step 3. Open the project
-1. Unzip `airline-ekfen.zip` somewhere easy to find, for example `Documents/airline-ekfen`.
-2. In VS Code: File > Open Folder, then pick the `airline-ekfen` folder.
-3. The files appear in the left panel. Click any file to read or edit it.
-
-### Step 4. Open the terminal inside VS Code
-Menu: Terminal > New Terminal. A panel opens at the bottom, already inside the project folder. Every command in this guide is typed there.
-
-### Step 5. Create a virtual environment
-A virtual environment is a private set of Python packages for this project, so it doesn't conflict with anything else on your computer.
-
-Windows:
+### Get the code
 ```
-python -m venv .venv
+git clone https://github.com/pabloacarreno-stack/airline-ekfen.git
+cd airline-ekfen
+```
+
+### Create a virtual environment and install the pinned packages
+
+Windows (PowerShell):
+```
+py -m venv .venv
 .venv\Scripts\activate
+pip install -r requirements.txt
 ```
-Mac:
+If PowerShell blocks the activate script, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, then activate again.
+
+Mac or Linux:
 ```
 python3 -m venv .venv
 source .venv/bin/activate
-```
-You'll see `(.venv)` at the start of the terminal line. Activate it again each time you reopen VS Code. VS Code may also ask "select this environment for the workspace". Click Yes.
-
-### Step 6. Install the packages
-```
 pip install -r requirements.txt
 ```
-This reads `requirements.txt` and installs everything the code uses: numpy, pandas, scikit-learn, EMD-signal (for EEMD), statsmodels (for KPSS), matplotlib, openpyxl, numba and joblib.
+
+`requirements.txt` pins exact versions, so results match the README.
 
 ---
 
@@ -59,20 +40,21 @@ This reads `requirements.txt` and installs everything the code uses: numpy, pand
 airline-ekfen/
   ekfen.py            the model: EEMD, Kalman filter, regressions, metrics
   simulate.py         Monte Carlo simulation from the paper (Sect. 4)
-  run_airlines.py     applies the model to AAL and DAL (paper Sect. 5)
-  requirements.txt    package list
-  README.md           the project front page on GitHub, with results
+  run_airlines.py     the model applied to AAL and DAL daily returns
+  oil_volatility.py   how AAL, DAL and SPY react to oil volatility
+  requirements.txt    pinned package versions
+  README.md           project summary and results
   GUIDE.md            this file
   data/
-    american.xlsx     AAL prices + financials (your upload)
-    delta.xlsx        DAL prices + financials (your upload)
+    american.xlsx     AAL daily prices (Yahoo Finance export) + annual financials
+    delta.xlsx        DAL daily prices (Yahoo Finance export) + annual financials
     drivers/
-      uso.xlsx        oil (your upload)
-      spy.xlsx        market (your upload)
+      uso.xlsx        USO daily prices (oil)
+      spy.xlsx        SPY daily prices (market)
   outputs/            tables and charts the scripts write
 ```
 
-To add a new predictor later (jet fuel, for example), export it from Yahoo Finance and save it in `data/drivers/`. The file name becomes the variable name, so `jets.xlsx` becomes `jets`. You don't need to change any code.
+To add a predictor (jet fuel, for example), save a Yahoo Finance export in `data/drivers/`. The file name becomes the variable name, so `jets.xlsx` becomes `jets`. No code changes are needed.
 
 ---
 
@@ -80,152 +62,107 @@ To add a new predictor later (jet fuel, for example), export it from Yahoo Finan
 
 ### ekfen.py: the model
 
-This file holds the method. The other two scripts import it.
+**Stage 1: `eemd_components(x, n_imfs)`.** EEMD splits one series into IMF1 (fastest) through IMFn (slowest) plus a residual. Adding all rows back gives the original series (paper Eq. 6). The number of IMFs is fixed so every run produces the same columns.
 
-**Imports (top of file).** These load the tools: numpy for math, pandas for tables, PyEMD for EEMD, scikit-learn for regressions, numba to speed up one solver.
+**Stage 2: `kalman_smooth(c)`.** A local level Kalman filter smooths each component. Each loop step runs the paper's Eqs. 10 to 13, marked in the comments. The noise settings are V = W = 1, as in the paper. The filter only uses past data.
 
-**Stage 1: `eemd_components(x, n_imfs)`**
-Paper p.6 and p.10: EEMD decomposes a non-stationary series into IMFs plus a residual, adding white noise and averaging to fix mode mixing.
-- Input: one price series.
-- Output: rows IMF1 (fastest wiggles) through IMFn (slowest cycle), plus the residual (long-run trend).
-- Adding all rows back together gives the original series (paper Eq. 6).
-- `trials=100` is how many noisy copies EEMD averages.
-- The number of IMFs is fixed (5 for stocks, 4 for the 100-point simulation) so every run produces the same columns.
+**`make_feature_sets(X, n_train)`: no look-ahead.** Builds four input sets:
 
-**Stage 2: `kalman_smooth(c)`**
-Paper p.8 and p.10: the Kalman filter estimates the true hidden state of a noisy series and smooths each component.
-- It models each component as a hidden true value plus noise.
-- Each loop step runs the paper's equations: predict covariance (Eq. 10), compute the gain (Eq. 11), update the estimate (Eq. 12), update the covariance (Eq. 13). The comments in the code mark each one.
-- The gain G is between 0 and 1. Near 1 means trust the new data point. Near 0 means trust the previous estimate, which gives a smoother output.
-- The noise settings are V = 1 (measurement noise) and W = 1 (state noise), the values the paper uses. These matter: in testing, a stronger smoothing setting more than doubled the simulation error, because heavy smoothing makes the filter lag behind the signal.
-- It only uses past data, so it works in real time.
+| Set | Meaning |
+|---|---|
+| E.KF | EEMD + Kalman (the paper's method) |
+| EEMD-only | EEMD without the Kalman step |
+| KF-only | Kalman filter on the raw predictors |
+| raw | the predictors as they are |
 
-**`make_features(X, use_eemd, use_kf)`**
-Builds the inputs for each version of the model:
-| use_eemd | use_kf | Result |
-|---|---|---|
-| True | True | E.KF (the paper's method) |
-| True | False | EEMD-only benchmark |
-| False | True | KF-only benchmark |
-| False | False | raw predictors |
+Training rows come from an EEMD of the training data only. For each test date, `_endpoint` runs an EEMD on the data up to that date and keeps the last value. That is why the scripts take longer than a single decomposition would: there is one EEMD per test date. EEMD is least accurate at the end of a series, which is the real-time constraint any live use of this model would face.
 
-The paper (p.3) lists these benchmarks: EEMD-only, KF-only, elastic net only, and standard OLS.
+**Stage 3: `make_model(name)`.** The seven regressions from the paper:
+- `OLS`: least squares, no penalty.
+- `Ridge`: L2 penalty; shrinks all coefficients.
+- `LASSO`: L1 penalty; sets weak coefficients to zero.
+- `adLASSO`: LASSO with per-coefficient weights from a ridge fit.
+- `SCAD` and `MCP`: penalties that shrink small coefficients and leave large ones almost untouched. scikit-learn has neither, so `_threshold` and `_cd_path` are a small solver written for this project. It raises a `ConvergenceWarning` if it hits its iteration limit.
+- `EN`: elastic net; cross-validation picks the L1/L2 mix and the penalty strength.
 
-**Stage 3: regressions, `make_model(name)`**
-Paper p.9 and p.14: elastic net combines the LASSO (L1) and ridge (L2) penalties, balancing shrinkage and selection. The simulation compares OLS, SCAD, MCP, ridge, LASSO, adaptive LASSO and EN.
-- `OLS`: plain least squares, no penalty.
-- `Ridge`: L2 penalty. Shrinks every coefficient, keeps all of them.
-- `LASSO`: L1 penalty. Sets weak coefficients to exactly zero.
-- `adLASSO`: LASSO with a weight on each coefficient taken from a first ridge fit, so strong predictors are penalized less.
-- `SCAD` and `MCP`: penalties that shrink small coefficients but leave large ones almost untouched. scikit-learn doesn't include them, so `_threshold` and `_cd_path` are a small solver written for this project.
-- `EN`: elastic net. It searches the L1/L2 mix and the penalty strength, and cross-validation picks the pair with the lowest error.
-- All inputs are standardized (mean 0, std 1) so the penalty treats every component equally.
+**`metrics(y, yhat, y_train)`.** RSS, RMSE, MAE and MASE (paper Eqs. 25 to 28). The MASE scale is mean |y(t) − y(t−1)| on the training data.
 
-**`metrics(y, yhat)`**
-Paper p.12 and p.13: RSS, RMSE, MAE and MASE. MASE below 1 means the model beats the naive forecast (yesterday's value).
-- RSS: sum of squared errors.
-- RMSE: typical error size, in dollars for stocks.
-- MAE: average absolute error.
-- MASE: MAE divided by the average day-to-day change. Below 1, the model beats "tomorrow equals today".
-
-**`compare(X, y, train_frac=0.7)`**
-Paper p.14: 70% training data, 30% testing data.
-- Splits the data in time order: first 70% train, last 30% test.
-- Runs EEMD once and reuses it.
-- Fits all 7 E.KF models plus the 4 benchmarks.
-- Returns the score table, the test predictions and the E.KF.EN coefficients.
-- `cv="kfold"` uses 10 shuffled folds (for the simulation). `cv="time"` uses forward-moving folds so the model never trains on the future (for stocks).
+**`compare(...)`.** Fits every model on the training rows and scores it on the test rows. All models in one call see the same rows and the same information. Extra benchmarks, such as a zero-return forecast, can be passed in.
 
 ### simulate.py: Monte Carlo simulation
 
-Paper p.13 and p.14: sine and cosine waves create non-stationary signals. Predictors combine trends, harmonics and Gaussian noise. y is built from harmonics that also appear in the predictors, and the predictors carry extra harmonics that don't affect y. n = 100 over [0, 9], 2,000 replications.
+Follows the paper's Sect. 4: four sine/cosine equations, n = 100 on [0, 9], 70/30 split, seven E.KF regressions plus the benchmarks.
+- `generate(seed)` builds one dataset.
+- `one_replication(seed)` runs `compare` on it and counts convergence warnings.
+- `main` runs replications in parallel on all CPU cores, averages the scores (paper Table 1 format), records how often each model wins, and writes the replication count and warning count to `outputs/simulation/run_info.txt`.
 
-- `generate(seed)` builds one dataset from the paper's four equations.
-- `one_replication(seed)` runs `compare` on that dataset.
-- `main` runs many replications in parallel on all CPU cores, averages the scores (the paper's Table 1 format), counts how often each model wins, and saves a chart.
-
-Run it:
 ```
 python simulate.py --reps 200
 ```
-With no `--reps` it runs the paper's 2,000 replications. That takes roughly an hour on a laptop.
+With no `--reps`, it runs the paper's 2,000 replications. To rebuild the table and chart from saved results without rerunning: `python simulate.py --summarize-only`.
 
 ### run_airlines.py: AAL and DAL
 
-Paper p.15: daily adjusted closing prices; non-stationarity confirmed with a KPSS test (null of level stationarity rejected at 5%). Paper p.3 and p.5: fuel is about 24.2% of airline operating costs, and US airline stocks show a negative relationship with oil.
+1. `read_yahoo` reads a Yahoo export (Excel or CSV), takes Adj Close, and drops dividend lines.
+2. `load_all` lines up the airlines and predictors on the same dates.
+3. `fuel_exposure` computes fuel as a share of revenue and of operating costs, to compare with the paper's 24.2%.
+4. `describe_with_kpss` builds the paper's Table 2 for prices and adds the KPSS test on returns.
+5. `return_betas` regresses each airline's daily return on oil and market returns together.
+6. The main loop converts prices to daily log returns, builds the walk-forward features once per period, and runs two setups:
+   - **same-day**: today's oil and SPY returns explain today's airline return (association).
+   - **next-day**: `shift_features` moves the predictors back one day, making it a real forecast.
 
-1. `read_yahoo` reads any Yahoo export, takes Adj Close, and drops dividend lines.
-2. `load_all` lines the two airlines and the predictors up on the same dates.
-3. `fuel_exposure` computes fuel as a share of revenue and of operating costs from your financials, to compare with the paper's 24.2%.
-4. `describe_with_kpss` builds the paper's Table 2 (mean, median, std, min, max, skewness, KPSS) for each series.
-5. `return_betas` regresses daily airline returns on oil and market returns. This tests the cited finding that airline stocks react more strongly to oil than to the market.
-6. The main loop runs `compare` for each airline on 2024 (the paper's year) and on the full 5 years, then saves tables and charts.
-7. `short_long_run` adds up the E.KF.EN coefficients: IMF1 and IMF2 count as short run, everything slower as long run. That is how the paper reaches "oil has a long-run effect".
+   Both setups use the same split date. Every model also gets a zero-return benchmark, and the main score is out-of-sample R² against it.
+7. `short_long_run` sums the E.KF.EN coefficients by time scale: IMF1 and IMF2 = a few days; IMF3 onward and the residual = weeks to months.
 
-Run it:
 ```
 python run_airlines.py
 ```
 
 ### oil_volatility.py: oil volatility
 
-1. `build_data` turns prices into daily log returns and computes oil volatility: the standard deviation of USO returns over the last 21 trading days, times the square root of 252 to make it a yearly figure.
-2. `return_regressions` asks whether a stock's daily return depends on oil's return and on the day's change in oil volatility. The airlines also include SPY, so market moves are removed. It uses Newey-West standard errors, which account for overlapping 21-day windows.
-3. `volatility_link` asks whether each stock gets more volatile when oil does.
-4. `regimes` sorts all days into thirds (low, medium, high oil volatility) and compares each stock's oil beta and volatility across them.
-5. `rolling_betas` computes the oil beta over each 63-day window, so you can see how it changes over time.
+1. `build_data` turns prices into daily log returns and computes oil volatility: the 21-day standard deviation of USO returns, times the square root of 252.
+2. `return_regressions` tests whether a stock's daily return depends on oil's return and on the day's change in oil volatility, with Newey-West standard errors. The airline regressions include SPY to remove market moves.
+3. `volatility_link` tests whether each stock gets more volatile when oil does.
+4. `regimes` sorts days into thirds by oil volatility and compares oil betas and volatility across them.
+5. `rolling_betas` computes the oil beta over each 63-day window.
 
-Run it:
 ```
 python oil_volatility.py
 ```
 
 ---
 
-## Part 4. Reading the outputs
+## Part 4. Outputs
 
-Everything goes into `outputs/`:
-| File | What it shows |
+| File | Contents |
 |---|---|
-| `simulation/table1_average_performance.csv` | Average RSS, RMSE, MAE, MASE per model (paper Table 1 format) |
-| `simulation/table1_rmse.png` | Bar chart of the above |
-| `table2_descriptive_kpss_2024.csv` | Paper Table 2 format for AAL, DAL, USO, SPY |
-| `accuracy_AAL_2024.csv` etc. | Test scores for every model |
-| `predictions_AAL_2024.png` etc. | Actual price vs E.KF.EN vs OLS on the test period |
-| `coefficients_AAL_2024.png` etc. | Which components E.KF.EN kept, and their signs |
-| `return_betas.csv` | Oil and market sensitivity of daily returns |
+| `simulation/table1_average_performance.csv` | Average RSS, RMSE, MAE, MASE per model, and how often each model won |
+| `simulation/run_info.txt` | Number of replications and convergence warnings |
+| `simulation/table1_rmse.png` | Bar chart of average RMSE |
+| `table2_descriptive_kpss_2024.csv`, `..._5yr.csv` | Paper Table 2 format, plus KPSS on returns |
+| `accuracy_<ticker>_<period>_<setup>.csv` | Scores for every model, including R2_vs_zero |
+| `predictions_<ticker>_<period>_<setup>.csv` | Test-period predictions |
+| `coefficients_<ticker>_<period>_<setup>.csv` | E.KF.EN coefficients |
+| `coefficients_<ticker>_<period>.png` | Chart of same-day E.KF.EN coefficients |
+| `r2_2024.png`, `r2_5yr.png` | Out-of-sample R² vs zero return, by model and setup |
+| `ekfen_summary.csv` | All scores in one table, with convergence warning counts |
+| `return_betas.csv` | Oil and market betas of daily returns |
 | `fuel_exposure.csv` | Fuel cost share from the financials |
-| `oil_volatility/1_return_regressions.csv` | Return sensitivity to oil returns and oil volatility changes |
-| `oil_volatility/2_volatility_link.csv` | Stock volatility vs oil volatility |
-| `oil_volatility/3_regimes.csv` | Low, medium, high oil volatility comparison |
-| `oil_volatility/rolling_oil_beta.png` | Oil beta over time with oil volatility shaded |
-
-To view a chart, click the .png file in the VS Code side panel.
+| `oil_volatility/*.csv`, `*.png` | Oil volatility regressions, regimes and rolling betas |
 
 ---
 
-## Part 5. Publishing to GitHub
+## Part 5. Saving changes to GitHub
 
-### Option A: GitHub Desktop (easiest)
-1. Install GitHub Desktop from desktop.github.com and sign in.
-2. File > Add Local Repository, pick the `airline-ekfen` folder. When it says this isn't a repository yet, click "create a repository".
-3. Name: `airline-ekfen`. Click Create Repository.
-4. Click "Publish repository" at the top. Uncheck "Keep this code private" if you want it public for recruiters.
-5. Later changes: edit files, write a short summary in the bottom left box, click Commit, then Push origin.
+In VS Code: open Source Control, type a short message, click **Commit**, then **Sync Changes**.
 
-### Option B: terminal
-1. On github.com click New repository, name it `airline-ekfen`, leave it empty (no README), and create it.
-2. In the VS Code terminal:
-   ```
-   git init
-   git add .
-   git commit -m "E.KF.EN model for AAL and DAL"
-   git branch -M main
-   git remote add origin https://github.com/YOUR-USERNAME/airline-ekfen.git
-   git push -u origin main
-   ```
-
-`.gitignore` keeps `.venv` and cache files out of GitHub.
+From the terminal:
+```
+git add .
+git commit -m "Describe the change"
+git push
+```
 
 ---
 
@@ -233,7 +170,7 @@ To view a chart, click the .png file in the VS Code side panel.
 
 | Error | Fix |
 |---|---|
-| `python` not recognized | Reinstall Python with "Add to PATH" checked, or use `python3` / `py` |
-| `ModuleNotFoundError` | The environment isn't active. Run the activate command from Step 5, then `pip install -r requirements.txt` |
+| `python` not recognized | Use `py` on Windows or `python3` on Mac/Linux |
+| `ModuleNotFoundError` | Activate the virtual environment, then `pip install -r requirements.txt` |
 | `FileNotFoundError: data/...` | Run the script from inside the `airline-ekfen` folder |
-| Mac asks to install developer tools when you run git | Click Install and wait, then run the command again |
+| `ConvergenceWarning` printed | A solver stopped at its iteration limit. Results for that model may be less reliable; the count is recorded in the output files |

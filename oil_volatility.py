@@ -14,7 +14,6 @@ returns, annualized (x sqrt(252)). Then four tests:
 Run:  python oil_volatility.py
 """
 
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +23,6 @@ import statsmodels.api as sm
 
 from run_airlines import load_all
 
-warnings.filterwarnings("ignore")
 pd.set_option("display.width", 160)
 
 OUT = Path(__file__).parent / "outputs" / "oil_volatility"

@@ -1,0 +1,2 @@
+replications: 200
+convergence warnings: 8310 (in 155 replications, median 2 per replication)

@@ -14,18 +14,22 @@ the method finds the useful components and ignores the rest.
 
 Each replication: first 70% train, last 30% test. Every model is scored with
 RSS, RMSE, MAE and MASE against the true y. The paper uses 2,000 replications.
+The decomposition never sees test data while training (see ekfen.py).
+The number of replications is saved in outputs/simulation/run_info.txt.
 
 Run:  python simulate.py              (2,000 replications)
       python simulate.py --reps 200   (quicker)
 """
 
 import argparse
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from joblib import Parallel, delayed
+from sklearn.exceptions import ConvergenceWarning
 
 import ekfen
 
@@ -47,12 +51,16 @@ def generate(seed, n=100):
 
 
 def one_replication(seed):
-    import warnings
-    warnings.filterwarnings("ignore")      # hide solver convergence notes
+    """Run all models on one simulated dataset. Solver convergence warnings
+    are counted (not hidden) and reported at the end."""
     X, y = generate(seed)
-    table, _, _ = ekfen.compare(X, y, train_frac=0.7, n_imfs=4, seed=seed,
-                                cv="kfold")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        table, _, _ = ekfen.compare(X, y, train_frac=0.7, n_imfs=4,
+                                    seed=seed, cv="kfold")
     table["rep"] = seed
+    table["convergence_warnings"] = sum(
+        issubclass(w.category, ConvergenceWarning) for w in caught)
     return table
 
 
@@ -62,24 +70,46 @@ def main(reps, jobs):
         delayed(one_replication)(s) for s in range(reps))
     allr = pd.concat(results).rename_axis("model").reset_index()
     allr.to_csv(OUT / "all_replications.csv", index=False)
+    summarize(allr)
 
-    # Table 1 style: average over replications
+
+def summarize(allr):
+    """Build Table 1, run_info.txt and the chart from all_replications.csv.
+    Can be rerun on its own:  python simulate.py --summarize-only"""
+    reps = allr["rep"].nunique()
+
+    # Table 1 style: average over replications, plus the median, because a
+    # few extreme replications can dominate the average
     table = allr.groupby("model")[["RSS", "RMSE", "MAE", "MASE"]].mean()
-    table = table.sort_values("RMSE")
+    table["median_RMSE"] = allr.groupby("model")["RMSE"].median()
+    table = table.sort_values("median_RMSE")
     # how often each model had the lowest test RMSE
     wins = allr.loc[allr.groupby("rep")["RMSE"].idxmin(), "model"]
     table["best_RMSE_%"] = (wins.value_counts(normalize=True) * 100) \
         .reindex(table.index).fillna(0)
     table.round(4).to_csv(OUT / "table1_average_performance.csv")
-    print(f"\nAverage test performance over {reps} replications\n",
+    print(f"\nTest performance over {reps} replications\n",
           table.round(4).to_string())
+
+    # report solver convergence problems instead of hiding them
+    warn_reps = allr.groupby("rep")["convergence_warnings"].first()
+    print(f"\nConvergence warnings: {int(warn_reps.sum())} in total, "
+          f"in {int((warn_reps > 0).sum())} of {reps} replications, "
+          f"median {warn_reps.median():.0f} per replication")
+    with open(OUT / "run_info.txt", "w") as f:
+        f.write(f"replications: {reps}\n"
+                f"convergence warnings: {int(warn_reps.sum())} "
+                f"(in {int((warn_reps > 0).sum())} replications, "
+                f"median {warn_reps.median():.0f} per replication)\n")
 
     fig, ax = plt.subplots(figsize=(9, 4.5))
     colors = ["#c0392b" if m == "E.KF.EN" else "#7f8c8d" for m in table.index]
-    table["RMSE"].plot.barh(ax=ax, color=colors)
+    table["median_RMSE"].plot.barh(ax=ax, color=colors, logx=True)
     ax.invert_yaxis()
-    ax.set_xlabel("Average test RMSE (lower is better)")
-    ax.set_title(f"Simulation: {reps} Monte Carlo replications, 70/30 split")
+    ax.set_xlabel("Median test RMSE, log scale (lower is better)")
+    ax.set_ylabel("")
+    ax.set_title(f"Simulation: {reps} replications, 70/30 split, "
+                 "no look-ahead")
     fig.tight_layout()
     fig.savefig(OUT / "table1_rmse.png", dpi=130)
 
@@ -88,5 +118,10 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--reps", type=int, default=2000)
     p.add_argument("--jobs", type=int, default=-1, help="CPU cores, -1 = all")
+    p.add_argument("--summarize-only", action="store_true",
+                   help="rebuild the table and chart from all_replications.csv")
     a = p.parse_args()
-    main(a.reps, a.jobs)
+    if a.summarize_only:
+        summarize(pd.read_csv(OUT / "all_replications.csv"))
+    else:
+        main(a.reps, a.jobs)
